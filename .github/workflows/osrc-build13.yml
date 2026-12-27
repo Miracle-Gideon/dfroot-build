@@ -1,0 +1,193 @@
+name: OSRC Build v13
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_vermagic:
+        type: string
+        required: true
+        default: '6.6.82-android15-8-abA065FXXUBCZD2-4k'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk at start (~10 GB)
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/share/swift \
+                      /usr/local/lib/android/sdk/system-images \
+                      /usr/local/lib/android/sdk/emulator \
+                      /usr/local/lib/android/sdk/cmake/*/bin
+          df -h /
+
+      - name: Clone DFRoot
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/diabl0w/DFRoot.git dfroot-src
+          ls -la dfroot-src/lkm
+
+      - name: Download source + config
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          curl -fL -o source.zip "https://github.com/Miracle-Gideon/DirtyFrag/releases/download/osrc-a065fxxubczd2/SM-A065F_16_Opensource.zip"
+          curl -fL -o config.gz "https://github.com/Miracle-Gideon/DirtyFrag/releases/download/osrc-a065fxxubczd2/config.gz"
+          unzip -q source.zip Kernel.tar.gz
+          tar -xzf Kernel.tar.gz
+          rm -f source.zip Kernel.tar.gz
+          df -h /
+
+      - name: Install toolchain
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm make bc libssl-dev libelf-dev bison flex cpio kmod pahole gcc g++ openssl perl
+          which llvm-strip
+
+      - name: Prepare config (device config as base)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          zcat ../config.gz > .config
+          rm -f .scmversion
+          apply_overrides() {
+            sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-android15-8-abA065FXXUBCZD2-4k"/' .config
+            sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' .config
+            sed -i 's/^CONFIG_WERROR=y/# CONFIG_WERROR is not set/' .config
+            sed -i 's/^CONFIG_DEBUG_INFO=y/# CONFIG_DEBUG_INFO is not set/' .config
+            sed -i 's/^CONFIG_DEBUG_INFO_DWARF5=y/# CONFIG_DEBUG_INFO_DWARF5 is not set/' .config
+            sed -i 's/^CONFIG_DEBUG_INFO_COMPRESSED_ZSTD=y/# CONFIG_DEBUG_INFO_COMPRESSED_ZSTD is not set/' .config
+            sed -i 's/^CONFIG_DEBUG_INFO_BTF=y/# CONFIG_DEBUG_INFO_BTF is not set/' .config
+            sed -i 's/^CONFIG_DEBUG_INFO_BTF_MODULES=y/# CONFIG_DEBUG_INFO_BTF_MODULES is not set/' .config
+          }
+          apply_overrides
+          make ARCH=arm64 LLVM=1 olddefconfig
+          apply_overrides
+          make ARCH=arm64 LLVM=1 olddefconfig
+          grep -E '^CONFIG_(MODULE_SIG|MODVERSIONS|LOCALVERSION|RANDSTRUCT|KPROBES)' .config || true
+
+      - name: Patch AutoFDO out of makefiles
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          sed -i 's|^CFLAGS_AUTOFDO_CLANG :=.*|CFLAGS_AUTOFDO_CLANG :=|' scripts/Makefile.autofdo || true
+          grep -rl 'fprofile-sample-use' . 2>/dev/null | while read f; do
+            sed -i 's|-fprofile-sample-use=[^ ]*||g' "$f"
+          done
+
+      - name: Build kernel (device config → matching CRCs)
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          make ARCH=arm64 LLVM=1 -j$(nproc) vmlinux modules 2>&1 | tee /tmp/build.log | tail -60
+          ls -la Module.symvers
+          df -h /
+
+      - name: Build dfroot.ko against DFRoot's lkm
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          cd kernel-6.6
+          make ARCH=arm64 LLVM=1 M="$GITHUB_WORKSPACE/dfroot-src/lkm" modules 2>&1 | tee /tmp/ext.log | tail -40
+          ls -lh "$GITHUB_WORKSPACE/dfroot-src/lkm/dfroot.ko"
+          strings "$GITHUB_WORKSPACE/dfroot-src/lkm/dfroot.ko" | grep '^vermagic='
+
+      - name: Strip debug with llvm-strip + verify
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/dfroot-src/lkm"
+          llvm-strip --strip-debug dfroot.ko -o dfroot-stripped.ko
+          ls -lh dfroot.ko dfroot-stripped.ko
+          strings dfroot-stripped.ko | grep '^vermagic='
+          readelf -SW dfroot-stripped.ko | grep -E '__versions|this_module'
+          got=$(strings dfroot-stripped.ko | grep '^vermagic=' | sed 's/^vermagic=//')
+          want="${{ inputs.expected_vermagic }} SMP preempt mod_unload modversions aarch64"
+          echo "got:  $got"
+          echo "want: $want"
+          [ "$got" = "$want" ] && echo "VERMAGIC OK" || { echo "VERMAGIC MISMATCH"; exit 1; }
+
+      - name: Free kernel tree before gradle (~5+ GB)
+        run: |
+          set -euo pipefail
+          sudo rm -rf kernel-6.6
+          df -h /
+
+      - name: Place .ko at all 8 KMI slots
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          mkdir -p dfroot-src/app/src/main/jni/ko
+          for kmi in android12-5.10 android13-5.10 android13-5.15 android14-5.15 android14-6.1 android15-6.6 android16-6.12 android17-6.18; do
+            cp "$GITHUB_WORKSPACE/dfroot-src/lkm/dfroot-stripped.ko" "dfroot-src/app/src/main/jni/ko/dfroot-${kmi}.ko"
+          done
+          ls -lh dfroot-src/app/src/main/jni/ko/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Generate throwaway keystore + signing.properties
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cd dfroot-src
+          keytool -genkeypair -keystore keystore.jks -storetype JKS \
+            -storepass df-ksu -keypass df-ksu \
+            -alias df-ksu -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=DFRoot"
+          printf 'KEYSTORE_FILE=../keystore.jks\nKEYSTORE_PASSWORD=df-ksu\nKEY_ALIAS=df-ksu\nKEY_PASSWORD=df-ksu\n' > signing.properties
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Build DFRoot APK
+        timeout-minutes: 30
+        working-directory: dfroot-src
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease 2>&1 | tee /tmp/gradle.log | tail -50
+
+      - name: Collect APK + module
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          apk=$(find dfroot-src/app/build/outputs/apk/release -name 'DFRoot_*.apk' | head -1)
+          cp "$apk" out/DFRoot-patched-v13.apk
+          cp dfroot-src/lkm/dfroot-stripped.ko out/dfroot-stripped-v13.ko
+          sha256sum out/DFRoot-patched-v13.apk > out/DFRoot-patched-v13.apk.sha256
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: apk
+          path: |
+            out/DFRoot-patched-v13.apk
+            out/DFRoot-patched-v13.apk.sha256
+            out/dfroot-stripped-v13.ko
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            /tmp/build.log
+            /tmp/ext.log
+            /tmp/gradle.log
+          retention-days: 7
+          if-no-files-found: ignore
